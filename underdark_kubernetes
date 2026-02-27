@@ -1,0 +1,923 @@
+# Kubernetes the Hard Way — Homelab Edition
+
+> A D&D-themed Kubernetes cluster built from scratch on Proxmox, inspired by [Kelsey Hightower's Kubernetes the Hard Way](https://github.com/kelseyhightower/kubernetes-the-hard-way). No `kubeadm`, no shortcuts — every component manually configured.
+
+## Table of Contents
+
+- [Overview](#overview)
+- [Infrastructure](#infrastructure)
+  - [Hardware](#hardware)
+  - [Network Topology](#network-topology)
+  - [VM Layout](#vm-layout)
+- [Prerequisites](#prerequisites)
+  - [Proxmox Setup](#proxmox-setup)
+  - [Cloud Image Template](#cloud-image-template)
+  - [VM Provisioning](#vm-provisioning)
+  - [Host Resolution](#host-resolution)
+  - [HAProxy Load Balancer](#haproxy-load-balancer)
+- [Kubernetes Components](#kubernetes-components)
+  - [PKI Infrastructure](#pki-infrastructure)
+  - [Kubeconfig Files](#kubeconfig-files)
+  - [Data Encryption Config](#data-encryption-config)
+  - [etcd Cluster](#etcd-cluster)
+- [Remaining Steps](#remaining-steps)
+- [Architecture Diagram](#architecture-diagram)
+
+---
+
+## Overview
+
+This project documents a bare-metal Kubernetes cluster deployed on a Proxmox hypervisor using the "Hard Way" methodology. Every certificate, config, and binary is provisioned manually to build a deep understanding of how Kubernetes components interact.
+
+The cluster uses a Forgotten Realms / Underdark naming convention:
+
+| Name | Role | Lore |
+|------|------|------|
+| **menzoberranzan** | Proxmox hypervisor | The city itself |
+| **lolth** | HAProxy load balancer | The Spider Queen — routes all traffic |
+| **matron-0/1/2** | Control plane nodes | The Matron Mothers — the ruling council |
+| **drider-0/1/2** | Worker nodes | Driders — they carry out the council's decrees |
+| **underdark** | Cluster name | The realm |
+| **vecna** | Network name | The lich that binds everything |
+
+**Kubernetes Version:** v1.29.2  
+**etcd Version:** v3.5.12  
+**OS:** Debian 12 (Bookworm) cloud image  
+**Container Runtime:** containerd (planned)  
+**CNI:** TBD (Cilium, Flannel, or Calico)
+
+---
+
+## Infrastructure
+
+### Hardware
+
+| Component | Spec |
+|-----------|------|
+| CPU | Intel Core i9-13900K (32 threads) |
+| RAM | 128GB DDR5 Corsair |
+| Motherboard | MSI Z790-P WiFi |
+| Boot Drive | NVMe SSD (ext4) |
+| Storage Pool | ZFS (4x 6TB WD Enterprise, mirrored vdevs) |
+| Hot-Swap Enclosure | Kingwin |
+
+### Network Topology
+
+```
+Internet
+   │
+   ▼
+[ISP Modem/Router — 10.0.0.1]
+   │
+   ▼
+[vmbr0 — Proxmox Bridge]
+   │
+   ├── 10.0.0.20   menzoberranzan (Proxmox host)
+   ├── 10.0.0.150  lolth (HAProxy LB)
+   ├── 10.0.0.151  matron-0 (controller)
+   ├── 10.0.0.152  matron-1 (controller)
+   ├── 10.0.0.153  matron-2 (controller)
+   ├── 10.0.0.154  drider-0 (worker)
+   ├── 10.0.0.155  drider-1 (worker)
+   └── 10.0.0.156  drider-2 (worker)
+```
+
+**Kubernetes Networking (planned):**
+
+| CIDR | Purpose |
+|------|---------|
+| `10.0.0.0/24` | Node network |
+| `10.200.0.0/16` | Pod CIDR (planned) |
+| `10.32.0.0/24` | Service CIDR (planned) |
+
+### VM Layout
+
+| VM ID | Name | Role | vCPU | RAM | Disk | IP |
+|-------|------|------|------|-----|------|----|
+| 9000 | debian12-cloud-template | Template | 4 | 4GB | 2GB | — |
+| 100 | lolth | Load Balancer | 2 | 1GB | 4GB | 10.0.0.150 |
+| 101 | matron-0 | Controller | 4 | 4GB | 20GB | 10.0.0.151 |
+| 102 | matron-1 | Controller | 4 | 4GB | 20GB | 10.0.0.152 |
+| 103 | matron-2 | Controller | 4 | 4GB | 20GB | 10.0.0.153 |
+| 104 | drider-0 | Worker | 4 | 4GB | 20GB | 10.0.0.154 |
+| 105 | drider-1 | Worker | 4 | 4GB | 20GB | 10.0.0.155 |
+| 106 | drider-2 | Worker | 4 | 4GB | 20GB | 10.0.0.156 |
+
+**Total allocation:** 26 vCPU, 25GB RAM
+
+---
+
+## Prerequisites
+
+### Proxmox Setup
+
+1. **Set hostname:**
+
+```bash
+hostnamectl set-hostname menzoberranzan
+```
+
+2. **Disable enterprise repos and enable free repos:**
+
+```bash
+sed -i 's/^deb/#deb/' /etc/apt/sources.list.d/pve-enterprise.list
+echo "deb http://download.proxmox.com/debian/pve bookworm pve-no-subscription" > /etc/apt/sources.list.d/pve-no-subscription.list
+sed -i 's/^deb/#deb/' /etc/apt/sources.list.d/ceph.list 2>/dev/null
+```
+
+3. **Update system and install tools:**
+
+```bash
+apt update && apt full-upgrade -y
+reboot
+
+apt install -y \
+  curl wget git vim htop tmux \
+  bridge-utils vlan \
+  gnupg software-properties-common \
+  ca-certificates apt-transport-https
+```
+
+4. **Create working directory and download K8s binaries:**
+
+```bash
+mkdir -p /root/k8s-the-hard-way && cd /root/k8s-the-hard-way
+
+KUBE_VERSION="v1.29.2"
+wget -q \
+  "https://dl.k8s.io/${KUBE_VERSION}/bin/linux/amd64/kubectl" \
+  "https://dl.k8s.io/${KUBE_VERSION}/bin/linux/amd64/kube-apiserver" \
+  "https://dl.k8s.io/${KUBE_VERSION}/bin/linux/amd64/kube-controller-manager" \
+  "https://dl.k8s.io/${KUBE_VERSION}/bin/linux/amd64/kube-scheduler" \
+  "https://dl.k8s.io/${KUBE_VERSION}/bin/linux/amd64/kubelet" \
+  "https://dl.k8s.io/${KUBE_VERSION}/bin/linux/amd64/kube-proxy"
+
+chmod +x kube*
+```
+
+5. **Install cfssl for certificate generation:**
+
+```bash
+apt install -y golang-cfssl
+```
+
+### Cloud Image Template
+
+Download the Debian 12 cloud image and create a reusable VM template:
+
+```bash
+wget -P /root/ https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
+
+# Create base VM
+qm create 9000 --name "debian12-cloud-template" --memory 4096 --cores 4 --net0 virtio,bridge=vmbr0
+
+# Import disk
+qm importdisk 9000 /root/debian-12-genericcloud-amd64.qcow2 local-lvm
+
+# Configure VM
+qm set 9000 --scsihw virtio-scsi-pci --scsi0 local-lvm:vm-9000-disk-0
+qm set 9000 --boot c --bootdisk scsi0
+qm set 9000 --ide2 local-lvm:cloudinit
+qm set 9000 --serial0 socket --vga serial0
+qm set 9000 --agent enabled=1
+
+# Convert to template
+qm template 9000
+```
+
+### VM Provisioning
+
+1. **Generate SSH key:**
+
+```bash
+ssh-keygen -t ed25519 -C "root@menzoberranzan"
+```
+
+2. **Clone and configure all VMs:**
+
+```bash
+# Load Balancer
+qm clone 9000 100 --name lolth --full
+qm set 100 --cores 2 --memory 1024
+qm set 100 --ipconfig0 ip=10.0.0.150/24,gw=10.0.0.1
+qm set 100 --sshkeys /root/.ssh/id_ed25519.pub
+qm set 100 --ciuser root
+
+# Controllers
+for i in 0 1 2; do
+  id=$((101 + i))
+  ip=$((151 + i))
+  qm clone 9000 $id --name matron-$i --full
+  qm set $id --cores 4 --memory 4096
+  qm set $id --ipconfig0 ip=10.0.0.$ip/24,gw=10.0.0.1
+  qm set $id --sshkeys /root/.ssh/id_ed25519.pub
+  qm set $id --ciuser root
+done
+
+# Workers
+for i in 0 1 2; do
+  id=$((104 + i))
+  ip=$((154 + i))
+  qm clone 9000 $id --name drider-$i --full
+  qm set $id --cores 4 --memory 4096
+  qm set $id --ipconfig0 ip=10.0.0.$ip/24,gw=10.0.0.1
+  qm set $id --sshkeys /root/.ssh/id_ed25519.pub
+  qm set $id --ciuser root
+done
+```
+
+3. **Start all VMs:**
+
+```bash
+for id in 100 101 102 103 104 105 106; do
+  qm start $id
+done
+```
+
+4. **Resize disks:**
+
+```bash
+# Lolth (small)
+qm resize 100 scsi0 +2G
+
+# Controllers and workers (20GB total)
+for id in 101 102 103 104 105 106; do
+  qm resize $id scsi0 +18G
+done
+
+# Grow filesystems inside VMs
+for ip in 150 151 152 153 154 155 156; do
+  ssh root@10.0.0.$ip "apt update && apt install -y cloud-guest-utils && growpart /dev/sda 1 && resize2fs /dev/sda1"
+done
+```
+
+5. **Update all VMs:**
+
+```bash
+for ip in 150 151 152 153 154 155 156; do
+  ssh root@10.0.0.$ip "apt update && apt upgrade -y"
+done
+```
+
+### Host Resolution
+
+Push `/etc/hosts` entries to all nodes:
+
+```bash
+# On menzoberranzan
+cat << EOF >> /etc/hosts
+
+# K8s the Hard Way - Underdark Cluster
+10.0.0.150 lolth
+10.0.0.151 matron-0
+10.0.0.152 matron-1
+10.0.0.153 matron-2
+10.0.0.154 drider-0
+10.0.0.155 drider-1
+10.0.0.156 drider-2
+EOF
+
+# On all VMs
+for ip in 150 151 152 153 154 155 156; do
+  ssh root@10.0.0.$ip "cat << EOF >> /etc/hosts
+
+# K8s the Hard Way - Underdark Cluster
+10.0.0.20  menzoberranzan
+10.0.0.150 lolth
+10.0.0.151 matron-0
+10.0.0.152 matron-1
+10.0.0.153 matron-2
+10.0.0.154 drider-0
+10.0.0.155 drider-1
+10.0.0.156 drider-2
+EOF"
+done
+```
+
+### HAProxy Load Balancer
+
+On `lolth`, install and configure HAProxy to distribute API server traffic across the three controllers:
+
+```bash
+ssh root@lolth
+apt install -y haproxy
+cp /etc/haproxy/haproxy.cfg /etc/haproxy/haproxy.cfg.bak
+```
+
+**`/etc/haproxy/haproxy.cfg`:**
+
+```
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+
+defaults
+    log     global
+    mode    http
+    option  httplog
+    option  dontlognull
+    timeout connect 5000
+    timeout client  50000
+    timeout server  50000
+
+# K8s API Server Frontend
+frontend k8s-api
+    bind *:6443
+    mode tcp
+    option tcplog
+    default_backend k8s-controllers
+
+# K8s API Server Backend
+backend k8s-controllers
+    mode tcp
+    option tcp-check
+    balance roundrobin
+    server matron-0 10.0.0.151:6443 check fall 3 rise 2
+    server matron-1 10.0.0.152:6443 check fall 3 rise 2
+    server matron-2 10.0.0.153:6443 check fall 3 rise 2
+
+# HAProxy Stats Page
+listen stats
+    bind *:8080
+    mode http
+    stats enable
+    stats uri /
+    stats refresh 10s
+```
+
+```bash
+systemctl restart haproxy
+systemctl enable haproxy
+```
+
+Stats dashboard available at `http://10.0.0.150:8080`.
+
+---
+
+## Kubernetes Components
+
+### PKI Infrastructure
+
+All certificates are generated on `menzoberranzan` using CloudFlare's `cfssl` toolkit, then distributed to the appropriate nodes.
+
+**Certificates generated (10 total):**
+
+| Certificate | CN | O | Purpose |
+|---|---|---|---|
+| CA | Kubernetes | Kubernetes | Root of trust — signs all other certs |
+| Admin | admin | system:masters | Superadmin kubectl access |
+| kubelet (×3) | system:node:drider-{0,1,2} | system:nodes | Worker node identity |
+| kube-controller-manager | system:kube-controller-manager | system:kube-controller-manager | Controller manager auth |
+| kube-proxy | system:kube-proxy | system:node-proxier | Kube-proxy auth |
+| kube-scheduler | system:kube-scheduler | system:kube-scheduler | Scheduler auth |
+| kube-apiserver | kubernetes | Kubernetes | API server TLS |
+| Service Account | service-accounts | Kubernetes | Signs service account tokens |
+
+**Organization info on all certs:**
+
+```json
+{
+  "C": "US",
+  "L": "Menzoberranzan",
+  "OU": "Underdark Cluster",
+  "ST": "The Underdark"
+}
+```
+
+#### 1. Certificate Authority
+
+```bash
+cd /root/k8s-the-hard-way && mkdir -p certs && cd certs
+
+cat << EOF > ca-config.json
+{
+  "signing": {
+    "default": { "expiry": "8760h" },
+    "profiles": {
+      "kubernetes": {
+        "usages": ["signing", "key encipherment", "server auth", "client auth"],
+        "expiry": "8760h"
+      }
+    }
+  }
+}
+EOF
+
+cat << EOF > ca-csr.json
+{
+  "CN": "Kubernetes",
+  "key": { "algo": "rsa", "size": 2048 },
+  "names": [{
+    "C": "US", "L": "Menzoberranzan", "O": "Kubernetes",
+    "OU": "Underdark Cluster", "ST": "The Underdark"
+  }]
+}
+EOF
+
+cfssl gencert -initca ca-csr.json | cfssljson -bare ca
+```
+
+#### 2. Admin Client Certificate
+
+```bash
+cat << EOF > admin-csr.json
+{
+  "CN": "admin",
+  "key": { "algo": "rsa", "size": 2048 },
+  "names": [{
+    "C": "US", "L": "Menzoberranzan", "O": "system:masters",
+    "OU": "Underdark Cluster", "ST": "The Underdark"
+  }]
+}
+EOF
+
+cfssl gencert \
+  -ca=ca.pem -ca-key=ca-key.pem \
+  -config=ca-config.json -profile=kubernetes \
+  admin-csr.json | cfssljson -bare admin
+```
+
+#### 3. Kubelet Client Certificates (one per worker)
+
+```bash
+for worker in drider-0 drider-1 drider-2; do
+  cat << EOF > ${worker}-csr.json
+{
+  "CN": "system:node:${worker}",
+  "key": { "algo": "rsa", "size": 2048 },
+  "names": [{
+    "C": "US", "L": "Menzoberranzan", "O": "system:nodes",
+    "OU": "Underdark Cluster", "ST": "The Underdark"
+  }]
+}
+EOF
+done
+
+cfssl gencert -ca=ca.pem -ca-key=ca-key.pem -config=ca-config.json \
+  -hostname=drider-0,10.0.0.154 -profile=kubernetes \
+  drider-0-csr.json | cfssljson -bare drider-0
+
+cfssl gencert -ca=ca.pem -ca-key=ca-key.pem -config=ca-config.json \
+  -hostname=drider-1,10.0.0.155 -profile=kubernetes \
+  drider-1-csr.json | cfssljson -bare drider-1
+
+cfssl gencert -ca=ca.pem -ca-key=ca-key.pem -config=ca-config.json \
+  -hostname=drider-2,10.0.0.156 -profile=kubernetes \
+  drider-2-csr.json | cfssljson -bare drider-2
+```
+
+#### 4. Controller Manager Certificate
+
+```bash
+cat << EOF > kube-controller-manager-csr.json
+{
+  "CN": "system:kube-controller-manager",
+  "key": { "algo": "rsa", "size": 2048 },
+  "names": [{
+    "C": "US", "L": "Menzoberranzan", "O": "system:kube-controller-manager",
+    "OU": "Underdark Cluster", "ST": "The Underdark"
+  }]
+}
+EOF
+
+cfssl gencert -ca=ca.pem -ca-key=ca-key.pem \
+  -config=ca-config.json -profile=kubernetes \
+  kube-controller-manager-csr.json | cfssljson -bare kube-controller-manager
+```
+
+#### 5. Kube-Proxy Certificate
+
+```bash
+cat << EOF > kube-proxy-csr.json
+{
+  "CN": "system:kube-proxy",
+  "key": { "algo": "rsa", "size": 2048 },
+  "names": [{
+    "C": "US", "L": "Menzoberranzan", "O": "system:node-proxier",
+    "OU": "Underdark Cluster", "ST": "The Underdark"
+  }]
+}
+EOF
+
+cfssl gencert -ca=ca.pem -ca-key=ca-key.pem \
+  -config=ca-config.json -profile=kubernetes \
+  kube-proxy-csr.json | cfssljson -bare kube-proxy
+```
+
+#### 6. Scheduler Certificate
+
+```bash
+cat << EOF > kube-scheduler-csr.json
+{
+  "CN": "system:kube-scheduler",
+  "key": { "algo": "rsa", "size": 2048 },
+  "names": [{
+    "C": "US", "L": "Menzoberranzan", "O": "system:kube-scheduler",
+    "OU": "Underdark Cluster", "ST": "The Underdark"
+  }]
+}
+EOF
+
+cfssl gencert -ca=ca.pem -ca-key=ca-key.pem \
+  -config=ca-config.json -profile=kubernetes \
+  kube-scheduler-csr.json | cfssljson -bare kube-scheduler
+```
+
+#### 7. API Server Certificate
+
+The API server cert includes all IPs and DNS names it can be reached by:
+
+```bash
+cat << EOF > kubernetes-csr.json
+{
+  "CN": "kubernetes",
+  "key": { "algo": "rsa", "size": 2048 },
+  "names": [{
+    "C": "US", "L": "Menzoberranzan", "O": "Kubernetes",
+    "OU": "Underdark Cluster", "ST": "The Underdark"
+  }]
+}
+EOF
+
+cfssl gencert -ca=ca.pem -ca-key=ca-key.pem -config=ca-config.json \
+  -hostname=10.32.0.1,10.0.0.151,10.0.0.152,10.0.0.153,10.0.0.150,127.0.0.1,kubernetes,kubernetes.default,kubernetes.default.svc,kubernetes.default.svc.cluster,kubernetes.default.svc.cluster.local \
+  -profile=kubernetes \
+  kubernetes-csr.json | cfssljson -bare kubernetes
+```
+
+#### 8. Service Account Key Pair
+
+```bash
+cat << EOF > service-account-csr.json
+{
+  "CN": "service-accounts",
+  "key": { "algo": "rsa", "size": 2048 },
+  "names": [{
+    "C": "US", "L": "Menzoberranzan", "O": "Kubernetes",
+    "OU": "Underdark Cluster", "ST": "The Underdark"
+  }]
+}
+EOF
+
+cfssl gencert -ca=ca.pem -ca-key=ca-key.pem \
+  -config=ca-config.json -profile=kubernetes \
+  service-account-csr.json | cfssljson -bare service-account
+```
+
+#### Distribute Certificates
+
+```bash
+# Workers get: CA cert + their own cert/key
+for worker in drider-0 drider-1 drider-2; do
+  scp ca.pem ${worker}-key.pem ${worker}.pem root@${worker}:~/
+done
+
+# Controllers get: CA cert/key + API server cert/key + service account cert/key
+for controller in matron-0 matron-1 matron-2; do
+  scp ca.pem ca-key.pem kubernetes-key.pem kubernetes.pem \
+    service-account-key.pem service-account.pem root@${controller}:~/
+done
+```
+
+### Kubeconfig Files
+
+Generated on `menzoberranzan` using `kubectl config` commands. Each kubeconfig tells a component where to find the API server, which certificate to use, and which identity to present.
+
+```bash
+cd /root/k8s-the-hard-way && mkdir -p configs && cd configs
+
+curl -LO "https://dl.k8s.io/release/v1.29.2/bin/linux/amd64/kubectl"
+chmod +x kubectl && mv kubectl /usr/local/bin/
+```
+
+#### 1. Kubelet Kubeconfigs (per worker, point at lolth)
+
+```bash
+for worker in drider-0 drider-1 drider-2; do
+  kubectl config set-cluster underdark \
+    --certificate-authority=../certs/ca.pem \
+    --embed-certs=true \
+    --server=https://10.0.0.150:6443 \
+    --kubeconfig=${worker}.kubeconfig
+
+  kubectl config set-credentials system:node:${worker} \
+    --client-certificate=../certs/${worker}.pem \
+    --client-key=../certs/${worker}-key.pem \
+    --embed-certs=true \
+    --kubeconfig=${worker}.kubeconfig
+
+  kubectl config set-context default \
+    --cluster=underdark \
+    --user=system:node:${worker} \
+    --kubeconfig=${worker}.kubeconfig
+
+  kubectl config use-context default --kubeconfig=${worker}.kubeconfig
+done
+```
+
+#### 2. Kube-Proxy Kubeconfig (shared, points at lolth)
+
+```bash
+kubectl config set-cluster underdark \
+  --certificate-authority=../certs/ca.pem --embed-certs=true \
+  --server=https://10.0.0.150:6443 \
+  --kubeconfig=kube-proxy.kubeconfig
+
+kubectl config set-credentials system:kube-proxy \
+  --client-certificate=../certs/kube-proxy.pem \
+  --client-key=../certs/kube-proxy-key.pem \
+  --embed-certs=true \
+  --kubeconfig=kube-proxy.kubeconfig
+
+kubectl config set-context default \
+  --cluster=underdark --user=system:kube-proxy \
+  --kubeconfig=kube-proxy.kubeconfig
+
+kubectl config use-context default --kubeconfig=kube-proxy.kubeconfig
+```
+
+#### 3. Controller Manager Kubeconfig (points at localhost)
+
+```bash
+kubectl config set-cluster underdark \
+  --certificate-authority=../certs/ca.pem --embed-certs=true \
+  --server=https://127.0.0.1:6443 \
+  --kubeconfig=kube-controller-manager.kubeconfig
+
+kubectl config set-credentials system:kube-controller-manager \
+  --client-certificate=../certs/kube-controller-manager.pem \
+  --client-key=../certs/kube-controller-manager-key.pem \
+  --embed-certs=true \
+  --kubeconfig=kube-controller-manager.kubeconfig
+
+kubectl config set-context default \
+  --cluster=underdark --user=system:kube-controller-manager \
+  --kubeconfig=kube-controller-manager.kubeconfig
+
+kubectl config use-context default --kubeconfig=kube-controller-manager.kubeconfig
+```
+
+#### 4. Scheduler Kubeconfig (points at localhost)
+
+```bash
+kubectl config set-cluster underdark \
+  --certificate-authority=../certs/ca.pem --embed-certs=true \
+  --server=https://127.0.0.1:6443 \
+  --kubeconfig=kube-scheduler.kubeconfig
+
+kubectl config set-credentials system:kube-scheduler \
+  --client-certificate=../certs/kube-scheduler.pem \
+  --client-key=../certs/kube-scheduler-key.pem \
+  --embed-certs=true \
+  --kubeconfig=kube-scheduler.kubeconfig
+
+kubectl config set-context default \
+  --cluster=underdark --user=system:kube-scheduler \
+  --kubeconfig=kube-scheduler.kubeconfig
+
+kubectl config use-context default --kubeconfig=kube-scheduler.kubeconfig
+```
+
+#### 5. Admin Kubeconfig (points at localhost)
+
+```bash
+kubectl config set-cluster underdark \
+  --certificate-authority=../certs/ca.pem --embed-certs=true \
+  --server=https://127.0.0.1:6443 \
+  --kubeconfig=admin.kubeconfig
+
+kubectl config set-credentials admin \
+  --client-certificate=../certs/admin.pem \
+  --client-key=../certs/admin-key.pem \
+  --embed-certs=true \
+  --kubeconfig=admin.kubeconfig
+
+kubectl config set-context default \
+  --cluster=underdark --user=admin \
+  --kubeconfig=admin.kubeconfig
+
+kubectl config use-context default --kubeconfig=admin.kubeconfig
+```
+
+#### Distribute Kubeconfigs
+
+```bash
+# Workers get their kubelet config + kube-proxy config
+for worker in drider-0 drider-1 drider-2; do
+  scp ${worker}.kubeconfig kube-proxy.kubeconfig root@${worker}:~/
+done
+
+# Controllers get controller-manager, scheduler, and admin configs
+for controller in matron-0 matron-1 matron-2; do
+  scp admin.kubeconfig kube-controller-manager.kubeconfig \
+    kube-scheduler.kubeconfig root@${controller}:~/
+done
+```
+
+### Data Encryption Config
+
+Encrypts Kubernetes Secrets at rest in etcd using AES-CBC:
+
+```bash
+cd /root/k8s-the-hard-way && mkdir -p encryption && cd encryption
+
+ENCRYPTION_KEY=$(head -c 32 /dev/urandom | base64)
+
+cat << EOF > encryption-config.yaml
+kind: EncryptionConfig
+apiVersion: v1
+resources:
+  - resources:
+      - secrets
+    providers:
+      - aescbc:
+          keys:
+            - name: key1
+              secret: ${ENCRYPTION_KEY}
+      - identity: {}
+EOF
+
+for controller in matron-0 matron-1 matron-2; do
+  scp encryption-config.yaml root@${controller}:~/
+done
+```
+
+### etcd Cluster
+
+etcd is the distributed key-value store that holds all cluster state. Deployed as a 3-node cluster across the matron nodes for high availability.
+
+#### Install etcd
+
+```bash
+ETCD_VER="v3.5.12"
+
+for controller in matron-0 matron-1 matron-2; do
+  ssh root@${controller} "
+    wget -q https://github.com/etcd-io/etcd/releases/download/${ETCD_VER}/etcd-${ETCD_VER}-linux-amd64.tar.gz
+    tar -xvf etcd-${ETCD_VER}-linux-amd64.tar.gz
+    mv etcd-${ETCD_VER}-linux-amd64/etcd* /usr/local/bin/
+    rm -rf etcd-${ETCD_VER}-linux-amd64*
+  "
+done
+```
+
+#### Configure etcd
+
+```bash
+for controller in matron-0 matron-1 matron-2; do
+  ssh root@${controller} "
+    mkdir -p /etc/etcd /var/lib/etcd
+    chmod 700 /var/lib/etcd
+    cp ~/ca.pem ~/kubernetes-key.pem ~/kubernetes.pem /etc/etcd/
+  "
+done
+```
+
+Create a systemd service on each controller. Each node's service file differs only in `--name`, `--initial-advertise-peer-urls`, `--listen-peer-urls`, `--listen-client-urls`, and `--advertise-client-urls` (using the node's own IP).
+
+**Example — matron-0 (`/etc/systemd/system/etcd.service`):**
+
+```ini
+[Unit]
+Description=etcd
+Documentation=https://github.com/etcd-io/etcd
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/etcd \
+  --name matron-0 \
+  --cert-file=/etc/etcd/kubernetes.pem \
+  --key-file=/etc/etcd/kubernetes-key.pem \
+  --peer-cert-file=/etc/etcd/kubernetes.pem \
+  --peer-key-file=/etc/etcd/kubernetes-key.pem \
+  --trusted-ca-file=/etc/etcd/ca.pem \
+  --peer-trusted-ca-file=/etc/etcd/ca.pem \
+  --peer-client-cert-auth \
+  --client-cert-auth \
+  --initial-advertise-peer-urls https://10.0.0.151:2380 \
+  --listen-peer-urls https://10.0.0.151:2380 \
+  --listen-client-urls https://10.0.0.151:2379,https://127.0.0.1:2379 \
+  --advertise-client-urls https://10.0.0.151:2379 \
+  --initial-cluster-token etcd-cluster-underdark \
+  --initial-cluster matron-0=https://10.0.0.151:2380,matron-1=https://10.0.0.152:2380,matron-2=https://10.0.0.153:2380 \
+  --initial-cluster-state new \
+  --data-dir=/var/lib/etcd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+> **Note:** matron-1 uses `10.0.0.152` and matron-2 uses `10.0.0.153` in the corresponding fields.
+
+#### Start the Cluster
+
+Start all three simultaneously (they need to find each other during bootstrap):
+
+```bash
+for controller in matron-0 matron-1 matron-2; do
+  ssh root@${controller} "systemctl daemon-reload && systemctl enable etcd && systemctl start etcd" &
+done
+wait
+```
+
+#### Verify
+
+```bash
+ssh root@matron-0 "ETCDCTL_API=3 etcdctl member list \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/etcd/ca.pem \
+  --cert=/etc/etcd/kubernetes.pem \
+  --key=/etc/etcd/kubernetes-key.pem"
+```
+
+All three matron nodes should be listed as `started`.
+
+---
+
+## Remaining Steps
+
+- [ ] Bootstrap the control plane (kube-apiserver, kube-controller-manager, kube-scheduler) on matron nodes
+- [ ] Bootstrap the workers (containerd, kubelet, kube-proxy) on drider nodes
+- [ ] Configure pod networking (CNI plugin)
+- [ ] Deploy CoreDNS addon
+- [ ] Smoke test — deploy a workload and verify end-to-end
+
+---
+
+## Architecture Diagram
+
+```
+                          ┌─────────────────────────────────┐
+                          │   menzoberranzan (Proxmox Host)  │
+                          │   i9-13900K · 128GB DDR5         │
+                          │   10.0.0.20                      │
+                          └───────────────┬─────────────────┘
+                                          │ vmbr0
+                    ┌─────────────────────┼─────────────────────┐
+                    │                     │                     │
+              ┌─────▼─────┐               │               ┌─────▼─────┐
+              │           │               │               │           │
+              │  drider-0 │         ┌─────▼─────┐         │  drider-1 │
+              │  (worker) │         │           │         │  (worker) │
+              │  .154     │         │   lolth   │         │  .155     │
+              └───────────┘         │  (HAProxy)│         └───────────┘
+                                    │   .150    │
+              ┌───────────┐         └─────┬─────┘         ┌───────────┐
+              │           │               │               │           │
+              │  drider-2 │     ┌─────────┼─────────┐     │           │
+              │  (worker) │     │         │         │     │           │
+              │  .156     │  ┌──▼──┐  ┌──▼──┐  ┌──▼──┐  │           │
+              └───────────┘  │ m-0 │  │ m-1 │  │ m-2 │  │           │
+                             │.151 │  │.152 │  │.153 │  │           │
+                             │     │  │     │  │     │  │           │
+                             │etcd │  │etcd │  │etcd │  │           │
+                             └─────┘  └─────┘  └─────┘  │           │
+                              matron-0 matron-1 matron-2             │
+                             (control plane nodes)                  │
+```
+
+---
+
+## Useful Commands
+
+```bash
+# Start all VMs
+for id in 100 101 102 103 104 105 106; do qm start $id; done
+
+# Stop all VMs gracefully
+for id in 100 101 102 103 104 105 106; do qm shutdown $id; done
+
+# Check etcd cluster health
+ssh root@matron-0 "ETCDCTL_API=3 etcdctl member list \
+  --endpoints=https://127.0.0.1:2379 \
+  --cacert=/etc/etcd/ca.pem \
+  --cert=/etc/etcd/kubernetes.pem \
+  --key=/etc/etcd/kubernetes-key.pem"
+
+# SSH sweep — check all nodes are up
+for ip in 150 151 152 153 154 155 156; do
+  ssh -o ConnectTimeout=5 root@10.0.0.$ip "hostname"
+done
+
+# HAProxy stats
+curl http://10.0.0.150:8080
+```
+
+---
+
+## Acknowledgments
+
+- [Kelsey Hightower — Kubernetes the Hard Way](https://github.com/kelseyhightower/kubernetes-the-hard-way)
+- Built with help from Claude (Anthropic) as a learning partner throughout the entire process
+
+---
+
+*"Welcome to the Underdark. Your packets enter, but they don't leave."*
